@@ -1,0 +1,386 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// smoothstep running downwards: 1 below `low`, 0 above `high`.
+static float fall(float high, float low, float x) { return 1 - smoothstep(low, high, x); }
+static float2 fall(float2 high, float2 low, float2 x) { return 1 - smoothstep(low, high, x); }
+
+struct Weather {
+    float day, cloud, rain, night, storm, snow, fog, seed;
+};
+
+/// Lengths are in pixels, like the position.
+struct Scene {
+    float2 size;
+    float2 tilt;
+    float radius, time, dark, slide;
+    Weather a, b;
+};
+
+// MARK: Noise
+
+static float hash31(float3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+}
+
+static float hash21(float2 p) {
+    return hash31(float3(p, 7.13));
+}
+
+static float noise(float3 p) {
+    float3 i = floor(p), f = fract(p);
+    f = f * f * (3 - 2 * f);
+    return mix(mix(mix(hash31(i), hash31(i + float3(1, 0, 0)), f.x),
+                   mix(hash31(i + float3(0, 1, 0)), hash31(i + float3(1, 1, 0)), f.x), f.y),
+               mix(mix(hash31(i + float3(0, 0, 1)), hash31(i + float3(1, 0, 1)), f.x),
+                   mix(hash31(i + float3(0, 1, 1)), hash31(i + float3(1, 1, 1)), f.x), f.y), f.z);
+}
+
+static float billow(float3 p, int octaves) {
+    float sum = 0, amp = 0.55;
+    for (int i = 0; i < octaves; i++) {
+        sum += amp * noise(p);
+        p = p * 2.13 + 11.7;
+        amp *= 0.46;
+    }
+    return sum;
+}
+
+// MARK: The sky inside
+
+struct Sky {
+    float3 top, middle, low, sun, shade, lit;
+};
+
+static Sky mixed(Sky a, Sky b, float t) {
+    return { mix(a.top, b.top, t), mix(a.middle, b.middle, t), mix(a.low, b.low, t),
+             mix(a.sun, b.sun, t), mix(a.shade, b.shade, t), mix(a.lit, b.lit, t) };
+}
+
+static Sky skyFor(float warm, Weather w) {
+    Sky day   = { float3(0.10, 0.40, 0.90), float3(0.38, 0.69, 0.99), float3(0.80, 0.92, 1.00),
+                  float3(1.00, 0.87, 0.58), float3(0.60, 0.74, 0.93), float3(1.00, 0.99, 0.97) };
+    Sky low   = { float3(0.28, 0.38, 0.80), float3(0.95, 0.62, 0.60), float3(1.00, 0.80, 0.52),
+                  float3(1.00, 0.66, 0.34), float3(0.72, 0.52, 0.68), float3(1.00, 0.87, 0.74) };
+    Sky wet   = { float3(0.17, 0.26, 0.40), float3(0.36, 0.48, 0.62), float3(0.62, 0.73, 0.82),
+                  float3(0.80, 0.86, 0.92), float3(0.28, 0.36, 0.48), float3(0.72, 0.79, 0.86) };
+    Sky dusty = { float3(0.02, 0.04, 0.17), float3(0.08, 0.12, 0.38), float3(0.27, 0.30, 0.66),
+                  float3(0.80, 0.86, 1.00), float3(0.08, 0.10, 0.28), float3(0.44, 0.50, 0.80) };
+    Sky wild  = { float3(0.07, 0.05, 0.21), float3(0.21, 0.15, 0.46), float3(0.56, 0.44, 0.82),
+                  float3(0.86, 0.78, 1.00), float3(0.14, 0.10, 0.31), float3(0.60, 0.50, 0.82) };
+    Sky cold  = { float3(0.25, 0.44, 0.72), float3(0.52, 0.70, 0.89), float3(0.82, 0.91, 0.98),
+                  float3(1.00, 0.96, 0.90), float3(0.52, 0.65, 0.83), float3(0.94, 0.97, 1.00) };
+    Sky pale  = { float3(0.45, 0.55, 0.64), float3(0.67, 0.74, 0.79), float3(0.88, 0.88, 0.86),
+                  float3(1.00, 0.94, 0.82), float3(0.58, 0.65, 0.71), float3(0.93, 0.93, 0.91) };
+    Sky s = mixed(day, low, warm);
+    s = mixed(s, wet, w.rain);
+    s = mixed(s, pale, w.fog);
+    s = mixed(s, cold, w.snow);
+    s = mixed(s, dusty, w.night);
+    return mixed(s, wild, w.storm);
+}
+
+/// Straight lines between random points: what makes lightning jagged.
+static float zigzag(float x, float seed) {
+    float i = floor(x);
+    return mix(hash21(float2(i, seed)), hash21(float2(i + 1, seed)), x - i) - 0.5;
+}
+
+/// Lightning: two quick blinks, then a rest.
+static float flash(float time, float storm) {
+    float beat = fract(time / 3.6) * 3.6;
+    return storm * (exp(-beat * 9.0) * 0.7 + step(0.22, beat) * exp(-(beat - 0.22) * 4.2));
+}
+
+static float density(float3 q, float time, float cloud, float seed, int octaves) {
+    float3 drift = float3(time * 0.035, -time * 0.006, time * 0.012);
+    float shape = billow(q * 2.3 + drift + 4.0 + seed * 3.7, octaves);
+    // Fair weather keeps its clouds low; bad weather fills the glass.
+    float height = mix(fall(0.10, -0.75, q.y) * 0.44 - 0.05, 0.30 + 0.12 * q.y, cloud);
+    return saturate((shape - 0.68 + height) * 5.0);
+}
+
+static float3 inside(float3 entry, float3 dir, float3 sunAt, float time,
+                     Weather w, thread const Sky &sky) {
+    float cloud = w.cloud;
+    float hidden = max(max(w.rain, w.storm), w.fog * 0.75);
+    float chord = max(0.0, -2 * dot(entry, dir));
+    float3 leave = entry + dir * chord;
+
+    float h = leave.y * 0.5 + 0.5;
+    float3 back = mix(sky.low, sky.middle, smoothstep(0.02, 0.48, h));
+    back = mix(back, sky.top, smoothstep(0.42, 1.0, h));
+
+    // The sun is a small bright ball with a wide, soft bloom.
+    float along = clamp(dot(sunAt - entry, dir), 0.0, chord);
+    float away = length(entry + dir * along - sunAt);
+    float clear = 1 - hidden;
+    float disc = fall(0.17, 0.125, away);
+    float bloom = (exp(-away * 4.6) * 0.95 + exp(-away * 1.9) * 0.34) * mix(1.0, 0.62, w.night);
+    back = 1 - (1 - back) * (1 - sky.sun * saturate(bloom * clear));
+    float3 face = mix(float3(1.0, 0.995, 0.97), mix(sky.sun, float3(1.0, 0.91, 0.70), 0.5), smoothstep(0.08, 0.17, away));
+    if (w.night > 0.01) {
+        // The moon keeps its seas, and the stars sit on the far wall.
+        float3 at = (entry + dir * along - sunAt) * 9.0;
+        float seas = smoothstep(0.42, 0.66, billow(at * 0.9 + 2.0, 3));
+        face = mix(face, mix(float3(0.98, 0.98, 1.0), float3(0.70, 0.75, 0.88), seas * 0.75), w.night);
+        float2 g = float2(atan2(leave.x, -leave.z), leave.y) * 15.0;
+        float k = hash21(floor(g));
+        float2 d = fract(g) - 0.5 - (float2(k, fract(k * 57.0)) - 0.5) * 0.6;
+        float twinkle = 0.65 + 0.35 * sin(time * (1.0 + k * 2.0) + k * 40.0);
+        back += w.night * step(0.62, k) * smoothstep(0.09 * k, 0.0, length(d)) * twinkle * smoothstep(-0.5, 0.2, leave.y) * fall(0.85, 0.65, abs(leave.x));
+    }
+    back = mix(back, face, disc * clear);
+    float strike = flash(time, w.storm);
+    float3 boltAt = float3(0.22 * sin(floor(time / 3.6) * 2.4), 0.0, -0.35);
+    if (strike > 0.01) {
+        // One jagged line down the middle of the glass.
+        float span = clamp(dot(boltAt - entry, dir), 0.0, chord);
+        float3 q = entry + dir * span;
+        float bolt = floor(time / 3.6);
+        float bend = zigzag(q.y * 5.5, bolt) * 0.36 + zigzag(q.y * 15.0, bolt + 9.0) * 0.13;
+        float wide = abs(q.x - boltAt.x - bend);
+        float reach = smoothstep(-0.72, -0.60, q.y) * fall(0.45, 0.30, q.y);
+        back += float3(0.92, 0.88, 1.0) * strike * reach * (exp(-wide * 75.0) * 2.6 + exp(-wide * 9.0) * 0.55);
+    }
+
+    // Clouds, front to back.
+    const int steps = 18;
+    float stride = chord / steps;
+    float jitter = hash21(entry.xy * 913.0);
+    float3 light = normalize(sunAt - float3(0, 0, -0.9));
+    float seen = 1;
+    float3 gathered = 0;
+    for (int i = 0; i < steps && seen > 0.03; i++) {
+        float3 q = entry + dir * stride * (i + jitter);
+        float edge = fall(1.0, 0.82, length(q));
+        float d = density(q, time, cloud, w.seed, 4) * edge;
+        if (d > 0.01) {
+            float toward = density(q + light * 0.20, time, cloud, w.seed, 2);
+            float lift = exp(-toward * 1.5) * mix(0.72, 1.0, smoothstep(-0.8, 0.5, q.y));
+            float3 c = mix(sky.shade, sky.lit, lift);
+            c += sky.sun * exp(-length(q - sunAt) * 2.6) * clear * 0.45;
+            c += float3(0.80, 0.74, 1.0) * strike * exp(-length(q - boltAt - float3(0, 0.35, 0)) * 2.4) * 0.95;
+            float a = 1 - exp(-d * stride * mix(7.0, 2.6, max(w.storm * 0.75, w.fog)));
+            gathered += seen * a * c;
+            seen *= 1 - a;
+        }
+    }
+    float3 col = gathered + back * seen;
+    if (w.fog > 0.01) {
+        float milk = billow(float3(entry.xy * 1.5, time * 0.05) + billow(entry * 1.6 + time * 0.04, 3), 4);
+        col = mix(col, mix(sky.middle, sky.lit, smoothstep(0.35, 0.75, milk)), w.fog * 0.72);
+    }
+    if (w.snow > 0.01) {
+        // A drift lying in the bottom of the glass, and flakes at three depths.
+        float hill = -0.52 + 0.07 * sin(entry.x * 3.2 + 0.6) + 0.035 * sin(entry.x * 7.0);
+        float ground = fall(hill + 0.015, hill - 0.015, entry.y);
+        float3 white = mix(float3(0.76, 0.85, 0.96), float3(1.0), smoothstep(-0.95, -0.45, entry.y + 0.10 * entry.x));
+        col = mix(col, white, ground * w.snow);
+        for (int i = 0; i < 3; i++) {
+            float scale = 5.0 + i * 3.2;
+            float2 g = entry.xy * scale + float2(sin(time * 0.5 + i * 2.0 + entry.y * 2.0) * 0.45, time * (0.75 + 0.18 * i)) + i * 17.0;
+            float k = hash21(floor(g) + i * 31.0);
+            float2 d = fract(g) - 0.5 - (float2(k, fract(k * 91.0)) - 0.5) * 0.55;
+            col = mix(col, float3(1), w.snow * step(0.42, k) * fall(0.16, 0.08, length(d) / (0.6 + 0.6 * k)) * 0.95);
+        }
+    }
+    return col;
+}
+
+// MARK: Rain on the glass
+
+// xy: how far the surface bends, z: how much of a drop is here.
+static float3 runs(float2 uv, float time, float2 cells, float seed) {
+    float2 g = uv * cells;
+    float column = floor(g.x);
+    float r = hash21(float2(column, seed));
+    g.y += time * (0.10 + 0.16 * r) + r * 17.0;
+    float2 id = floor(g), f = fract(g) - 0.5;
+    float k = hash21(id + seed);
+    if (k < 0.35) return 0;
+
+    // Each drop sticks, then slips.
+    float beat = fract(time * (0.16 + 0.12 * k) + k * 9.0);
+    float slip = smoothstep(0.0, 0.75, beat) - smoothstep(0.75, 1.0, beat);
+    float2 centre = float2((k - 0.65) * 0.7 + 0.05 * sin(g.y * 5.0 + k * 40.0), 0.30 - 0.60 * slip);
+    float2 aspect = float2(cells.y / cells.x, 1);
+    float2 d = (f - centre) * aspect;
+    d.y *= d.y > 0 ? 0.72 : 1.0;
+    float size = 0.075 + 0.055 * k;
+    float drop = fall(size, size * 0.72, length(d));
+
+    // Beads left behind above it.
+    float2 bead = float2(d.x, (fract(f.y * 6.0) - 0.5) / 6.0);
+    float left = step(0.0, d.y) * fall(0.55, 0.05, d.y);
+    float trail = fall(size * 0.42, size * 0.24, length(bead)) * left;
+
+    float2 bend = d / size * drop + bead / (size * 0.42) * trail * (1 - drop);
+    return float3(bend, max(drop, trail));
+}
+
+static float3 beads(float2 uv, float time, float scale, float seed) {
+    float2 g = uv * scale;
+    float2 id = floor(g), f = fract(g) - 0.5;
+    float k = hash21(id + seed), j = hash21(id.yx + seed * 3.1);
+    float life = fract(time * 0.05 + k * 7.0);
+    float size = (0.10 + 0.20 * j) * smoothstep(0.0, 0.12, life) * fall(1.0, 0.75, life);
+    float2 d = f - float2(k - 0.5, j - 0.5) * 0.5;
+    float m = size < 0.02 ? 0.0 : fall(size, size * 0.7, length(d));
+    return float3(d / max(size, 0.02) * m, m * step(0.45, k));
+}
+
+/// Where drops overlap, the taller one is in front.
+static float height(float3 drop) { return drop.z * (1.6 - min(length(drop.xy), 1.5)); }
+
+// MARK: The orb
+
+struct Mood {
+    Sky sky;
+    float3 sunAt, glow;
+    float clear;
+};
+
+static Mood moodFor(Weather w, float2 tilt) {
+    Mood m;
+    float arc = sin(M_PI_F * saturate(w.day));
+    float warm = smoothstep(0.38, 0.95, 1 - arc);
+    m.sky = skyFor(warm, w);
+    m.sunAt = float3(mix(-0.50, 0.50, w.day) + tilt.x * 0.30, -0.12 + 0.56 * arc + tilt.y * 0.30, -0.25);
+    m.clear = 1 - max(max(w.rain, w.storm), w.fog * 0.75);
+    float3 glow = mix(float3(1.0, 0.80, 0.46), float3(1.0, 0.62, 0.42), warm);
+    glow = mix(glow, float3(0.52, 0.68, 0.86), max(w.rain, w.snow));
+    glow = mix(glow, float3(0.70, 0.76, 0.80), w.fog);
+    glow = mix(glow, float3(0.42, 0.52, 1.0), w.night);
+    m.glow = mix(glow, float3(0.60, 0.42, 0.95), w.storm);
+    return m;
+}
+
+/// The page around one orb: a soft shadow, and the light the glass throws through it.
+static float4 ground(float2 p, float r, Mood m, float dark) {
+    float2 f = p - float2(-m.sunAt.x * 0.22, -1.10);
+    float contact = exp(-dot(f / float2(0.44, 0.050), f / float2(0.44, 0.050)));
+    float spread = exp(-dot(f / float2(0.62, 0.12), f / float2(0.62, 0.12)));
+    float2 c = p - float2(-m.sunAt.x * 0.40, -1.075);
+    float caustic = exp(-dot(c / float2(0.34, 0.050), c / float2(0.34, 0.050)));
+    float glow = exp(-dot(c / float2(0.46, 0.17), c / float2(0.46, 0.17)));
+
+    float3 shade = mix(float3(0.14, 0.20, 0.30), float3(0.16, 0.28, 0.50), m.clear) * (1 - dark);
+    float shadeA = saturate(contact * 0.30 + spread * 0.16);
+    float glowA = saturate(caustic * mix(0.16, 0.46, m.clear) + glow * mix(0.14, 0.40, m.clear));
+    float3 page = shade * shadeA * (1 - glowA) + m.glow * glowA;
+    float pageA = shadeA * (1 - glowA) + glowA;
+
+    // A halo in the air around the glass.
+    float air = exp(-max(r - 1.0, 0.0) * 8.5) * mix(0.14, 0.24, m.clear) * mix(1.0, 1.5, dark);
+    float3 tint = mix(m.sky.middle, m.glow, 0.35 * m.clear);
+    return float4(tint * air + page * (1 - air), air + pageA * (1 - air));
+}
+
+static float3 ball(float2 p, float r, Weather w, Mood m, float2 tilt, float time) {
+    Sky sky = m.sky;
+    float3 n = float3(p, sqrt(max(0.0, 1 - r * r)));
+    float3 look = float3(0, 0, -1);
+
+    // Rain bends the surface the light comes through.
+    float wet = max(w.rain, w.storm * 0.55);
+    float2 wrap = float2(atan2(n.x, n.z + 0.35), asin(clamp(n.y, -1.0, 1.0)));
+    float3 water = 0;
+    if (wet > 0.01) {
+        float3 a = runs(wrap, time, float2(5.0, 1.7), 3.0 + w.seed);
+        float3 b = runs(wrap * 1.55 + 5.3, time, float2(5.0, 1.7), 11.0 + w.seed);
+        float3 s = beads(wrap + 9.0, time, 11.0, 5.0);
+        water = a;
+        water = height(b) > height(water) ? b : water;
+        water = height(s) > height(water) ? s : water;
+        water *= smoothstep(0.15, 0.75, wet) * fall(1.0, 0.9, r);
+    }
+    float3 bent = normalize(n + float3(water.xy * 0.85, 0));
+    float3 dir = refract(look, bent, 1.0 / 1.30);
+    if (dot(n, dir) > -0.02) dir = refract(look, n, 1.0 / 1.30);
+
+    float3 col = inside(n, dir, m.sunAt, time, w, sky);
+
+    // Wet glass is misted, except where a drop has cleared it.
+    col = mix(col, mix(sky.middle, sky.low, 0.55), w.rain * 0.30 * (1 - water.z));
+    float shine = water.z * pow(saturate(dot(normalize(float3(water.xy, 0.6)), normalize(float3(-0.5, 0.7, 0.6)))), 9.0);
+    col = mix(col, col * 0.84, water.z * smoothstep(0.55, 1.0, length(water.xy)));
+    col += shine * mix(0.75, 0.55, w.storm);
+
+    // Glass: a dense edge, a bright rim, and the room reflected in it.
+    float edge = 1 - n.z;
+    col = mix(col, sky.top * mix(0.9, 0.8, w.rain), smoothstep(0.35, 0.95, edge) * 0.55);
+    float rim = pow(edge, 4.0) * mix(1.0, 0.7, max(w.night, w.storm));
+    float facing = dot(normalize(p + 1e-4), normalize(float2(-0.55, 0.83)));
+    float3 spectrum = 0.5 + 0.5 * cos(6.2832 * (edge * 1.5 + float3(0.0, 0.33, 0.62)));
+    col += rim * (0.34 + 0.30 * saturate(facing) + 0.42 * saturate(-facing));
+    col += spectrum * smoothstep(0.55, 0.85, edge) * fall(1.0, 0.88, edge) * 0.16;
+
+    // A long soft window, upper left, wrapped round the ball.
+    float angle = atan2(p.y, p.x) - 2.30 + tilt.x * 0.25;
+    float band = smoothstep(0.76, 0.86, r) * fall(0.955, 0.90, r);
+    col += band * exp(-angle * angle / 0.16) * mix(0.70, 0.42, max(w.night, w.storm));
+    // Light leaving low on the far side.
+    float2 l = p - float2(-m.sunAt.x * 0.5, -0.80);
+    col += m.glow * exp(-dot(l / float2(0.46, 0.13), l / float2(0.46, 0.13))) * mix(0.10, 0.42, m.clear) * (1 - w.snow * 0.8);
+
+    // Roll off the brightest light instead of clipping it.
+    return select(col, 0.88 + 0.12 * tanh((col - 0.88) / 0.08), col > 0.88);
+}
+
+struct Corner { float4 position [[position]]; };
+
+vertex Corner corner(uint id [[vertex_id]]) {
+    float2 at = float2((id << 1) & 2, id & 2);
+    return { float4(at * 2 - 1, 0, 1) };
+}
+
+fragment half4 halo(Corner in [[stage_in]], constant Scene &scene [[buffer(0)]]) {
+    const float apart = 2.36;
+    float2 position = in.position.xy, size = scene.size, tilt = scene.tilt;
+    float radius = scene.radius, dark = scene.dark;
+    float2 p = (position - float2(size.x * 0.5, size.y * 0.5 - radius * 0.08)) / radius;
+    p.y = -p.y;
+    float pixel = 1.0 / radius;
+
+    float2 pa = p + float2(scene.slide * apart, 0);
+    float ra = length(pa);
+    Mood ma = moodFor(scene.a, tilt);
+    float4 page = ground(pa, ra, ma, dark);
+
+    // Between two cities the balls pull together like drops of water.
+    bool two = scene.slide > 0.001 && scene.b.seed >= 0;
+    float2 qa = pa, qb = pa;
+    float r = ra, share = 0;
+    Mood mb = ma;
+    if (two) {
+        float2 pb = p + float2((scene.slide - 1) * apart, 0);
+        float rb = length(pb);
+        mb = moodFor(scene.b, tilt);
+        float4 other = ground(pb, rb, mb, dark);
+        page = other + page * (1 - other.a);
+        float k = 1.25 * smoothstep(0.02, 0.34, scene.slide) * fall(0.98, 0.66, scene.slide);
+        float h = k > 0.001 ? max(k - abs(ra - rb), 0.0) / k : 0.0;
+        r = min(ra, rb) - h * h * k * 0.25;
+        share = smoothstep(-0.22, 0.22, ra - rb);
+        // Each side keeps its own centre, so neither sky is pinched at the neck.
+        qa = pa / max(ra, 1e-3) * max(r, 0.0);
+        qb = pb / max(rb, 1e-3) * max(r, 0.0);
+    }
+
+    // Fade out before the edge of the view.
+    float2 far = min(position, size - position);
+    page *= two ? smoothstep(0.0, radius * 0.16, far.y) : smoothstep(0.0, radius * 0.16, min(far.x, far.y));
+
+    if (r > 1.0) return half4(page);
+    float3 col;
+    if (share <= 0.0) col = ball(qa, length(qa), scene.a, ma, tilt, scene.time);
+    else if (share >= 1.0) col = ball(qb, length(qb), scene.b, mb, tilt, scene.time);
+    else col = mix(ball(qa, length(qa), scene.a, ma, tilt, scene.time),
+                   ball(qb, length(qb), scene.b, mb, tilt, scene.time), share);
+
+    float a = fall(1.0, 1.0 - 1.2 * pixel, r);
+    return half4(half3(mix(page.rgb, col, a)), half(mix(page.a, 1.0, a)));
+}
